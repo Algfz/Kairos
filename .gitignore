@@ -10,3 +10,12 @@ __pycache__/
 *.pkl
 *.parquet
 local/
+
+# 本地配置与密钥
+config/*.toml
+!config/data.example.toml
+.env
+.env.*
+!.env.example
+
+logs/

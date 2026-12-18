@@ -1,0 +1,27 @@
+# 数据补全目标配置
+# 只声明"补什么、补到什么规则"；每个币已同步到哪里由 data/store 里的文件自身记录。
+# 每个 [[targets]] 是一个独立的补全目标，之后加 OKX/其他市场时继续在后面追加即可。
+
+[[targets]]
+exchange = "binance"
+market = "um"
+enabled = true
+
+# K 线补全
+bar_enabled = true
+bar_intervals = ["5m"]   # 支持多个粒度时在这里追加，如 ["5m", "1h"]
+bar_overlap = 1          # 从已存最后一根的前一根开始重取，修正可能的重算
+
+# 资金费率补全
+funding_enabled = true
+funding_overlap = 1      # 从已存最后一条的前一条开始重取
+
+# 目标币种来源（K 线与资金费率各自独立）：
+#   "store" = 该类数据在库里已有的币种；也可改为显式列表 ["BTCUSDT", "ETHUSDT"]
+bar_symbols = "store"
+funding_symbols = "store"
+include_new_symbols = false   # 第一版不自动加入交易所新上架币种
+
+# 请求控制
+timeout_ms = 30000
+max_retries = 3
