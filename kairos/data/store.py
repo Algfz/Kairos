@@ -1,4 +1,6 @@
 import pandas as pd
+import pyarrow.parquet as pq
+from collections import OrderedDict
 from pathlib import Path
 from datetime import datetime
 
@@ -68,6 +70,28 @@ def _to_utc_timestamp(value: str | datetime) -> pd.Timestamp:
         return ts.tz_localize('UTC')
     return ts.tz_convert('UTC')
 
+def _drop_close_duplicates(funding: pd.DataFrame, min_gap: str = '1s') -> pd.DataFrame:
+    """合并相隔不到 min_gap 的相邻记录，每组只保留第一条。
+
+    资金费率数据里偶尔有同一次结算被记成两条、时间戳只差几毫秒的情况。
+
+    Args:
+        funding: 资金费率 DataFrame，index 为结算时间。
+        min_gap: 相邻记录的时间差小于它时视为同一次结算。
+
+    Returns:
+        pd.DataFrame: 合并后的资金费率数据。
+    """
+    if funding.empty:
+        return funding
+
+    # 每条记录与上一条的时间差；第一条没有上一条，差为 NaT
+    gap = funding.index.to_series().diff()
+
+    # 保留第一条，以及与上一条相隔不小于 min_gap 的记录
+    keep = gap.isna() | (gap >= pd.Timedelta(min_gap))
+
+    return funding.loc[keep]
 
 def upsert_bars(df: pd.DataFrame,
                 symbol: str,
@@ -206,6 +230,136 @@ def upsert_funding(df: pd.DataFrame,
     temp_path.replace(path)
 
 
+# ---- 数据缓存 ----
+# 缓存只在回测这类"数据文件不会变"的场景打开：读过的 K 线和资金费率文件整份留在
+# 内存里，之后的查询在内存里切片，不再读磁盘。实盘不要打开，否则同步更新了文件也读到旧数据。
+
+_CACHE = OrderedDict()              # K 线：文件路径 -> 整份 DataFrame
+_FUNDING_CACHE = OrderedDict()      # 资金费率：文件路径 -> 整份 DataFrame
+_CACHE_ENABLED = False
+MAX_CACHED_FILES = 256              # K 线最多缓存多少个文件，超出时淘汰最久没用的
+MAX_CACHED_FUNDING_FILES = 2000     # 资金费率最多缓存多少个文件；每个只有几十 KB，可以全部缓存
+
+
+def enable_cache(max_files: int | None = None) -> None:
+    """打开数据缓存。
+
+    打开后 get_bars、get_last_bar_timestamp、get_funding、
+    get_last_funding_timestamp 会把读过的文件留在内存里。
+    只适合回测：缓存打开期间文件被更新（同步写入）时，查询仍会读到旧数据。
+    用完记得调 clear_cache() 释放内存。
+
+    Args:
+        max_files: K 线最多缓存多少个文件；None 表示保持当前上限。
+            本地全部 K 线读进内存大约要 10 GB。
+
+    Returns:
+        None: 打开缓存，不返回内容。
+
+    Raises:
+        ValueError: max_files 小于 1。
+    """
+    global _CACHE_ENABLED, MAX_CACHED_FILES
+
+    if max_files is not None:
+        if max_files < 1:
+            raise ValueError(f'max_files must be at least 1, got {max_files}')
+        MAX_CACHED_FILES = max_files
+
+    _CACHE_ENABLED = True
+
+
+def clear_cache() -> None:
+    """清空数据缓存，释放内存。
+
+    Returns:
+        None: 清空缓存，不返回内容。
+    """
+    _CACHE.clear()
+    _FUNDING_CACHE.clear()
+
+
+def _load_frame(cache: OrderedDict, max_files: int, path: Path, prepare = None) -> pd.DataFrame:
+    """取出 cache 里 path 对应的整份数据；未命中时读文件并放进 cache。
+
+    Args:
+        cache: 存放数据的缓存字典。
+        max_files: 这个缓存最多放多少个文件。
+        path: Parquet 文件路径。
+
+    Returns:
+        pd.DataFrame: 整份数据，index 按时间升序。
+    """
+    frame = cache.get(path)
+
+    if frame is not None:
+        # 命中：标记为刚刚用过
+        cache.move_to_end(path)
+        return frame
+
+    # 未命中：整份读入。缓存里的这份要应付以后的所有查询，所以不裁剪列
+    frame = pd.read_parquet(path)
+
+    if prepare is not None:
+        frame = prepare(frame)
+
+    # 按位置切片要求索引有序；正常文件本来就有序，这里只是兜底
+    if not frame.index.is_monotonic_increasing:
+        frame = frame.sort_index()
+
+    cache[path] = frame
+
+    # 超出上限时删掉最久没用的
+    while len(cache) > max_files:
+        cache.popitem(last=False)
+
+    return frame
+
+
+def _slice_frame(frame: pd.DataFrame,
+                 start_ts: pd.Timestamp,
+                 end_ts: pd.Timestamp) -> pd.DataFrame:
+    """从已按时间排好序的整份数据里切出 [start_ts, end_ts)，返回副本。
+
+    Args:
+        frame: index 按时间升序的整份数据。
+        start_ts: 区间开始时间（包含）。
+        end_ts: 区间结束时间（不包含）。
+
+    Returns:
+        pd.DataFrame: 区间内的数据，是独立副本，修改它不会影响原数据。
+    """
+    lo = frame.index.searchsorted(start_ts, side='left')
+    hi = frame.index.searchsorted(end_ts, side='left')
+
+    # copy 一份，避免调用方改到缓存里的数据
+    return frame.iloc[lo:hi].copy()
+
+
+def _read_bars(path: Path, fields: list[str] | None) -> pd.DataFrame:
+    """从磁盘读 K 线文件；fields 不为 None 时只读这些列。
+
+    Args:
+        path: K 线 Parquet 文件路径。
+        fields: 可选列名列表；为 None 时读全部列。
+
+    Returns:
+        pd.DataFrame: 文件里的全部行，只包含 fields 指定的列（为 None 时全部列）。
+
+    Raises:
+        ValueError: fields 中包含文件里不存在的列名。
+    """
+    if fields is None:
+        return pd.read_parquet(path)
+
+    # 先用文件尾部的元数据校验列名，避免读盘后才发现
+    missing_fields = set(fields) - set(pq.read_schema(path).names)
+    if missing_fields:
+        raise ValueError(f'unknown fields: {sorted(missing_fields)}')
+
+    return pd.read_parquet(path, columns=fields)
+
+
 def get_bars(symbol: str,
              interval: str,
              start: str | datetime,
@@ -240,16 +394,19 @@ def get_bars(symbol: str,
     if not path.exists():
         raise FileNotFoundError(f'bars file not found: {path}')
 
-    # 读取文件
-    bars = pd.read_parquet(path)
-
     # 统一 start 和 end 格式
     start_ts = _to_utc_timestamp(start)
     end_ts = _to_utc_timestamp(end)
 
-    # 筛选数据
-    mask = (bars.index >= start_ts) & (bars.index < end_ts)
-    bars = bars.loc[mask]
+    if _CACHE_ENABLED:
+        # 缓存打开：整份在内存里，按位置切出 [start, end)
+        frame = _load_frame(_CACHE, MAX_CACHED_FILES, path)
+        bars = _slice_frame(frame, start_ts, end_ts)
+    else:
+        # 缓存关闭：只读需要的列，再按时间过滤
+        bars = _read_bars(path, fields)
+        mask = (bars.index >= start_ts) & (bars.index < end_ts)
+        bars = bars.loc[mask]
 
     # 处理 fields 并返回
     if fields is not None:
@@ -260,6 +417,60 @@ def get_bars(symbol: str,
         bars = bars[fields]
     return bars
 
+def get_value_at(symbol: str,
+                 interval: str,
+                 at: str | datetime,
+                 field: str,
+                 exchange: str = 'binance',
+                 market: str = 'um') -> float | None:
+    """返回开盘时间等于 at 的那根 K 线在 field 列上的值。
+
+    只需要一个数时用它，比 get_bars 快：缓存打开时不做切片和拷贝，
+    直接按位置取值。
+
+    Args:
+        symbol: 币种标识，例如 'BTCUSDT'。
+        interval: K 线粒度，例如 '5m'。
+        at: K 线的开盘时间。字符串按 UTC 解释，带时区时间会转换为 UTC。
+        field: 列名，例如 'open'、'close'。
+        exchange: 交易所名称，默认 'binance'。
+        market: 市场类型，默认 'um'。
+
+    Returns:
+        float | None: 该列的值；没有这根 K 线时返回 None。
+
+    Raises:
+        FileNotFoundError: 对应币种的数据文件不存在。
+        ValueError: field 不是数据里的列。
+    """
+    path = _bars_path(symbol, interval, exchange, market)
+
+    if not path.exists():
+        raise FileNotFoundError(f'bars file not found: {path}')
+
+    at_ts = _to_utc_timestamp(at)
+
+    if not _CACHE_ENABLED:
+        # 缓存关闭：读盘后筛出这一根
+        bars = _read_bars(path, [field])
+        bars = bars.loc[bars.index == at_ts]
+        if bars.empty:
+            return None
+        return float(bars[field].iloc[0])
+
+    frame = _load_frame(_CACHE, MAX_CACHED_FILES, path)
+
+    if field not in frame.columns:
+        raise ValueError(f'unknown fields: {[field]}')
+
+    # 第一个开盘时间不早于 at 的位置
+    lo = frame.index.searchsorted(at_ts, side='left')
+
+    # 没有这根 K 线
+    if lo >= len(frame) or frame.index[lo] != at_ts:
+        return None
+
+    return float(frame[field].iat[lo])
 
 def get_funding(symbol: str,
                 start: str | datetime,
@@ -290,18 +501,78 @@ def get_funding(symbol: str,
     if not path.exists():
         raise FileNotFoundError(f'funding file not found: {path}')
 
-    # 读取文件
-    funding = pd.read_parquet(path)
-
     # 统一 start 和 end 格式
     start_ts = _to_utc_timestamp(start)
     end_ts = _to_utc_timestamp(end)
+
+    if _CACHE_ENABLED:
+        # 缓存打开：整份在内存里，按位置切出 [start, end)
+        frame = _load_frame(_FUNDING_CACHE, MAX_CACHED_FUNDING_FILES, path,
+                            prepare=_drop_close_duplicates)
+        return _slice_frame(frame, start_ts, end_ts)
+
+    # 读取文件
+    funding = pd.read_parquet(path)
+
+    # 合并相隔不到 1 秒的相邻记录
+    funding = _drop_close_duplicates(funding)
 
     # 筛选数据
     mask = (funding.index >= start_ts) & (funding.index < end_ts)
     funding = funding.loc[mask]
 
     return funding
+
+
+def has_funding(symbol: str,
+                start: str | datetime,
+                end: str | datetime,
+                exchange: str = 'binance',
+                market: str = 'um') -> bool:
+    """返回 [start, end) 内是否存在资金费结算记录。
+
+    只需要判断有没有时用它，比 get_funding 快：缓存打开时只比较位置，不切片。
+    资金费按结算时刻记录，大多数 5 分钟窗口里没有结算，这一步用来避免
+    为空窗口白切一个表。
+
+    Args:
+        symbol: 币种标识，例如 'BTCUSDT'。
+        start: 区间开始时间（包含）。字符串按 UTC 解释，带时区时间会转换为 UTC。
+        end: 区间结束时间（不包含）。字符串按 UTC 解释，带时区时间会转换为 UTC。
+        exchange: 交易所名称，默认 'binance'。
+        market: 市场类型，默认 'um'。
+
+    Returns:
+        bool: 区间内有结算记录时为 True。
+
+    Raises:
+        FileNotFoundError: 对应币种的资金费率数据文件不存在。
+    """
+    path = _funding_path(symbol, exchange, market)
+
+    if not path.exists():
+        raise FileNotFoundError(f'funding file not found: {path}')
+
+    # 统一 start 和 end 格式
+    start_ts = _to_utc_timestamp(start)
+    end_ts = _to_utc_timestamp(end)
+
+    if _CACHE_ENABLED:
+        # 缓存打开：整份在内存里，只比较两个位置，不取数据
+        frame = _load_frame(_FUNDING_CACHE, MAX_CACHED_FUNDING_FILES, path,
+                            prepare=_drop_close_duplicates)
+        # 第一个结算时间不早于 start 的位置
+        lo = frame.index.searchsorted(start_ts, side='left')
+        # 第一个结算时间不早于 end 的位置
+        hi = frame.index.searchsorted(end_ts, side='left')
+        # 两个位置之间有记录，就是有结算
+        return bool(hi > lo)
+
+    # 缓存关闭：读盘、合并重复记录，再按时间过滤
+    funding = pd.read_parquet(path)
+    funding = _drop_close_duplicates(funding)
+    mask = (funding.index >= start_ts) & (funding.index < end_ts)
+    return bool(mask.any())
 
 
 def get_last_bar_timestamp(symbol: str,
@@ -324,6 +595,13 @@ def get_last_bar_timestamp(symbol: str,
 
     if not path.exists():
         return None
+
+    if _CACHE_ENABLED:
+        # 缓存里的整份按时间升序，最后一行就是最后一根
+        frame = _load_frame(_CACHE, MAX_CACHED_FILES, path)
+        if frame.empty:
+            return None
+        return frame.index[-1]
 
     bars = pd.read_parquet(path)
     if bars.empty:
@@ -350,7 +628,19 @@ def get_last_funding_timestamp(symbol: str,
     if not path.exists():
         return None
 
+    if _CACHE_ENABLED:
+        # 缓存里的整份按时间升序，最后一行就是最后一次结算
+        frame = _load_frame(_FUNDING_CACHE, MAX_CACHED_FUNDING_FILES, path,
+                            prepare=_drop_close_duplicates)
+        if frame.empty:
+            return None
+        return frame.index[-1]
+
     funding = pd.read_parquet(path)
+
+    # 合并相隔不到 1 秒的相邻记录
+    funding = _drop_close_duplicates(funding)
+
     if funding.empty:
         return None
     return funding.index.max()
@@ -402,6 +692,46 @@ def list_bar_symbols(interval: str,
 
     return _list_parquet_symbols(STORE_ROOT / exchange / market / interval)
 
+def list_bar_intervals(exchange: str = 'binance',
+                       market: str = 'um') -> list[str]:
+    """查询指定交易所和市场下已有 K 线数据的粒度。
+
+    只统计目录中实际存在有效 K 线 Parquet 文件的粒度，
+    会忽略 funding 目录、空目录和只含临时文件的目录。
+
+    Args:
+        exchange: 交易所名称，默认 'binance'。
+        market: 市场类型，默认 'um'。
+
+    Returns:
+        list[str]: 按字母排序的 K 线粒度列表；目录不存在时返回空列表。
+
+    Raises:
+        ValueError: exchange 或 market 为空或包含非法路径字符。
+    """
+    # 路径安全检查，避免 exchange / market 指向存储根目录之外
+    for value in (exchange, market):
+        if not value or any(x in value for x in ('/', '\\', '..')):
+            raise ValueError(f'invalid path component: {value!r}')
+
+    # 当前交易所和市场的存储根目录
+    root = STORE_ROOT / exchange / market
+    if not root.is_dir():
+        return []
+
+    intervals = []
+
+    # 遍历该市场下的子目录，找出实际存在 K 线数据的粒度
+    for path in root.iterdir():
+        # 跳过普通文件和资金费率目录
+        if not path.is_dir() or path.name == 'funding':
+            continue
+
+        # 至少存在一个有效 K 线文件时，才把该目录视为可用粒度
+        if _list_parquet_symbols(path):
+            intervals.append(path.name)
+
+    return sorted(intervals)
 
 def list_funding_symbols(exchange: str = 'binance',
                          market: str = 'um') -> list[str]:

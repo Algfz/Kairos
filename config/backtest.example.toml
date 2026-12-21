@@ -1,0 +1,27 @@
+# 回测配置模板：复制成 config/backtest.toml 再改
+
+[backtest]
+start = "2024-01-01"          # 回测起始时间（UTC）
+end = "2025-01-01"            # 回测结束时间（UTC）
+initial_cash = 100000         # 初始资金（USDT）
+
+# 以下可选，不写就用默认值
+# interval = "5m"             # K 线粒度
+# fee_rate = 0.0              # 手续费率
+# delist_grace = "1D"         # 多久没有新 K 线算停止交易
+# min_notional = 10.0         # 最小下单金额
+
+# 策略清单：每个策略一条
+#   id      在 Trade 里的唯一标识
+#   class   策略类的路径：模块路径.类名
+#   weight  分配给它的资金比例
+#   params  传给策略构造函数的关键字参数（可选）
+
+[[strategies]]
+id = "btc_30"
+class = "strategies.fixed_allocation.FixedAllocation"
+weight = 1.0
+
+[strategies.params]
+symbol = ["binance", "um", "BTCUSDT"]
+fraction = 0.3
