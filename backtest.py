@@ -14,7 +14,8 @@ from datetime import datetime
 from pathlib import Path
 
 from kairos.backtest.engine import BacktestEngine
-from kairos.core.environment import create_environment
+from kairos.backtest.report import ReportRecorder, write_report
+from kairos.core.environment import BacktestEnvironment
 from kairos.core.strategy import BaseStrategy
 
 # 配置文件和输出目录都相对这个文件所在的位置，不依赖当前工作目录。
@@ -30,7 +31,9 @@ def load_config():
         dict: 完整的配置，含 'backtest' 和 'strategies' 两项。
     """
     # TOML 要按二进制方式打开，tomllib.load 读出来是字典
-    with open(CONFIG_PATH, 'rb') as file:
+    # 没有本地配置时使用示例配置，让 clone 仓库的人无需改配置即可试跑。
+    path = CONFIG_PATH if CONFIG_PATH.exists() else CONFIG_PATH.with_name('backtest.example.toml')
+    with open(path, 'rb') as file:
         return tomllib.load(file)
 
 
@@ -38,7 +41,7 @@ def build_strategy(strategy_config, env):
     """按配置创建一个策略。
 
     配置里的 class 是策略类的路径：模块路径.类名，
-    例如 'strategies.fixed_allocation.FixedAllocation'。
+    例如 'strategies.buy_and_hold.BuyAndHold'。
 
     Args:
         strategy_config: 一条策略配置，含 id、class、weight，可选 params。
@@ -51,9 +54,9 @@ def build_strategy(strategy_config, env):
         TypeError: class 指向的类不是 BaseStrategy 的子类。
     """
     # rsplit('.', 1) 从右边按点切一次：
-    # 'strategies.fixed_allocation.FixedAllocation'
-    # → module_name = 'strategies.fixed_allocation'
-    # → class_name  = 'FixedAllocation'
+    # 'strategies.buy_and_hold.BuyAndHold'
+    # → module_name = 'strategies.buy_and_hold'
+    # → class_name  = 'BuyAndHold'
     module_name, class_name = strategy_config['class'].rsplit('.', 1)
 
     # 按字符串名字导入模块，再从这个模块里取出类
@@ -107,7 +110,7 @@ def report(curve, initial_cash, problems):
     drawdown = (equity / equity.cummax() - 1).min()
 
     # 权益曲线第一行是启动那一次，之后每次调仓一行
-    print(f'调仓次数: {len(equity) - 1}')
+    print(f'唤醒批次（不含启动）: {len(equity) - 1}')
     print(f'最终权益: {final:,.2f} U')
     print(f'总收益:   {total_return:.2%}')
     print(f'最大回撤: {drawdown:.2%}')
@@ -128,35 +131,73 @@ def save(curve):
     RUNS_DIR.mkdir(exist_ok=True)
 
     # 文件名里带当前时间，避免覆盖上一次的输出
-    path = RUNS_DIR / f'equity_{datetime.now():%Y%m%d_%H%M%S}.csv'
+    path = RUNS_DIR / f'equity_{datetime.now():%Y%m%d_%H%M%S_%f}.csv'
     curve.to_csv(path)
     print(f'\n权益曲线已保存: {path}')
+    return path
+
+
+def compare_strategies(config, curve, problems):
+    """独立运行顶层策略，各占独立账户的 100%；不把独跑结果当成组合归因。"""
+    items = config['strategies']
+    result = []
+    if not config.get('report', {}).get('compare_strategies', True):
+        return result
+    for item in items:
+        if len(items) == 1 and item['weight'] == 1:
+            if problems:
+                result.append(dict(id=item['id'], error=f'运行出现 {len(problems)} 次执行问题', points=[]))
+                continue
+            solo = curve  # 相同初始资金、相同权重和参数，无需重新运行
+        else:
+            settings = config['backtest']
+            env = BacktestEnvironment(settings)
+            try:
+                strategy = build_strategy({**item, 'weight': 1.0}, env)
+                runner = BacktestEngine(env, [strategy], settings['end'])
+                solo = runner.run()
+                if runner.problems:
+                    raise ValueError(f'独立运行出现 {len(runner.problems)} 次核验问题')
+            except Exception as error:
+                # 辅助对照失败不应抹掉已经完成的组合回测结果。
+                result.append(dict(id=item['id'], error=str(error), points=[]))
+                continue
+            finally:
+                env.close()
+        result.append(dict(id=item['id'], weight=item['weight'], points=[
+            [str(t).replace(' ', 'T'), float(v)] for t, v in solo['equity'].items()]))
+    return result
 
 
 def main():
     """运行一次回测。"""
+    if not CONFIG_PATH.exists():
+        print(f'未找到 {CONFIG_PATH}，本次使用示例配置。')
     config = load_config()
     # [backtest] 这一节：起止时间、初始资金、可选的执行器参数
     backtest = config['backtest']
 
     # 1. 建环境：时钟、数据服务、账户、执行器、Trade
-    env = create_environment('backtest', backtest)
+    env = BacktestEnvironment(backtest)
 
     try:
         # 2. 按配置建策略
         strategies = build_strategies(config, env)
 
         # 3. 跑引擎
-        engine = BacktestEngine(env, strategies, end=backtest['end'])
+        recorder = ReportRecorder()
+        engine = BacktestEngine(env, strategies, end=backtest['end'], on_sample=recorder.record)
         curve = engine.run()
         problems = engine.problems
+        report(curve, backtest['initial_cash'], problems)
+        csv_path = save(curve)
+        html_path = csv_path.with_suffix('.html')
+        write_report(html_path, config, recorder.rows, problems, env.account.events,
+                     compare_strategies(config, curve, problems))
+        print(f'交互报告（浏览器打开）: {html_path}')
     finally:
         # 无论成功还是出错，都清空数据缓存
         env.close()
-
-    # 4. 输出结果
-    report(curve, backtest['initial_cash'], problems)
-    save(curve)
 
 
 # 只有直接运行这个文件时才执行 main()；

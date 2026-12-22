@@ -39,14 +39,16 @@ class BacktestEngine:
         problems: 每次执行遇到的问题，[(时间, 问题列表)]。
     """
 
-    def __init__(self, environment, strategies, end):
+    def __init__(self, environment, strategies, end, on_sample=None):
         """初始化回测引擎。
 
         Args:
             environment: 回测环境（BacktestEnvironment）。
             strategies: 策略实例列表。
             end: 回测结束时间。字符串按 UTC 解释，带时区时间会转换为 UTC。
+            on_sample: 可选回调，每次估值后用它记录当时的账户快照。
         """
+        self.on_sample = on_sample
         self.env = environment
         # list(strategies) 把传进来的可迭代对象变成列表，方便反复遍历
         self.strategies = list(strategies)
@@ -111,7 +113,11 @@ class BacktestEngine:
             self.problems.append((time, problems))
 
         # 不管有没有交易，都记一笔权益
-        self.equity_curve.append((time, self.env.account.equity()))
+        equity = self.env.account.equity()
+        self.equity_curve.append((time, equity))
+        # 只观察已经完成的这一轮，不为报告额外唤醒策略或执行交易。
+        if self.on_sample is not None:
+            self.on_sample(self.env.clock.now(), equity, self.env.account)
 
     def run(self):
         """运行回测。

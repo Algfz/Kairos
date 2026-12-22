@@ -11,17 +11,18 @@ initial_cash = 100000         # 初始资金（USDT）
 # delist_grace = "1D"         # 多久没有新 K 线算停止交易
 # min_notional = 10.0         # 最小下单金额
 
+[report]
+# 多策略时，为对照表逐个独立回测；不需要对照或策略很慢时可关闭。
+compare_strategies = true
+
 # 策略清单：每个策略一条
 #   id      在 Trade 里的唯一标识
 #   class   策略类的路径：模块路径.类名
 #   weight  分配给它的资金比例
 #   params  传给策略构造函数的关键字参数（可选）
 
+# 这个公开示例不需要 params，clone 后不用修改策略即可运行
 [[strategies]]
-id = "btc_30"
-class = "strategies.fixed_allocation.FixedAllocation"
+id = "buy_and_hold_btc"
+class = "strategies.buy_and_hold.BuyAndHold"
 weight = 1.0
-
-[strategies.params]
-symbol = ["binance", "um", "BTCUSDT"]
-fraction = 0.3

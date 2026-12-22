@@ -46,6 +46,23 @@ class VirtualAccount:
         self.fee_rate = fee_rate
         self.positions = {}                 # key -> 数量，正多负空
         self.events = []                    # 补算时发生的事，由调用方取走记录
+        # 以下是从账户创建起累计的统计值，供回测报告读取；提交目标仓位不会改变它们。
+
+        # 模拟成交笔数：每笔成功成交的非零金额订单计 1 笔，不是调仓轮数。
+        # 一轮调仓可能成交多个品种；没有成交时不增加，也不计退市时的系统结算。
+        self.order_count = 0
+
+        # 双边累计成交额（USDT）：每笔买入和卖出都按成交金额的绝对值累加。
+        # 例如先买入 100 U，再卖出 40 U，累计成交额是 140 U，用于计算换手率。
+        self.traded_notional = 0.0
+
+        # 累计交易手续费（USDT）：每次成交累加 |成交金额| × 手续费率。
+        # 手续费已经从现金扣除，这里只记账，不会再扣一次，也不包含资金费。
+        self.fees_paid = 0.0
+
+        # U 本位资金费净支出（USDT）：支付记正，收到记负，不是各笔费用绝对值之和。
+        # 例如支付 3 U、收到 5 U，净支出是 -2 U，表示账户净收到 2 U。
+        self.funding_paid = 0.0
         self._last_update = clock.now()
         self._step = pd.Timedelta(interval)
         self._grace = pd.Timedelta(delist_grace)
@@ -198,7 +215,11 @@ class VirtualAccount:
         # 买入时 cash 减少，卖出时增加
         self.cash -= usdt_amount
         # 手续费按成交金额收，多空一样
-        self.cash -= abs(usdt_amount) * self.fee_rate
+        fee = abs(usdt_amount) * self.fee_rate
+        self.cash -= fee
+        self.fees_paid += fee
+        self.traded_notional += abs(usdt_amount)
+        self.order_count += 1
 
         if new_qty == 0:
             del self.positions[key]
@@ -291,4 +312,6 @@ class VirtualAccount:
             if price is None:
                 price = self._value_price(key)
             # 多头在费率为正时付，空头收
-            self.cash -= qty * price * rate
+            cost = qty * price * rate
+            self.cash -= cost
+            self.funding_paid += cost

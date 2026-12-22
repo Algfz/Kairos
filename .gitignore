@@ -20,3 +20,12 @@ config/*.toml
 !.env.example
 
 logs/
+
+# 个人策略不公开：保留包初始化、编写说明和公开示例
+strategies/*
+!strategies/__init__.py
+!strategies/README.md
+!strategies/buy_and_hold.py
+
+# 示例策略只留在本地当模板，不提交
+strategies/fixed_allocation.py
