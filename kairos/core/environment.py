@@ -246,16 +246,24 @@ class Trade:
     def execute(self):
         # 没有任何已注册策略时什么都不做：空目标等于清仓
         if not self._weights:
-            return []
+            return [], []
 
         final = self.aggregate()
 
-        problems = self.executor.validate(final)
+        # 核验结果分两类：硬错误要整轮拒绝；取不到成交价的币只跳过自己
+        problems, skipped = self.executor.validate(final)
         if problems:
-            return problems
+            # 有硬错误：整轮不交易，持仓保持原状
+            return problems, []
 
-        self.executor.execute(final)
-        return []
+        # 跳过的币从目标里剔除，执行器不会动它们的持仓
+        skip_keys = [key for key, _ in skipped]
+        if skip_keys:
+            skip = set(skip_keys)
+            final = {key: value for key, value in final.items() if key not in skip}
+
+        self.executor.execute(final, skip=skip_keys)
+        return [], skipped
     
 
 
@@ -280,7 +288,8 @@ class BacktestEnvironment:
                 'fee_rate'（手续费率，默认 0.0）、
                 'delist_grace'（多久没有新 K 线算停止交易，默认 '1D'）、
                 'leverage'（每个市场的杠杆倍数，默认 None）、
-                'min_notional'（最小下单金额，默认 10.0）。
+                'min_notional'（最小下单金额，默认 10.0）、
+                'cache_files'（K 线最多缓存多少个文件，默认沿用 store 的 256）。
         """
         self.clock = BacktestClock(config['start'])
         self.data = BacktestData(self.clock)
@@ -301,7 +310,8 @@ class BacktestEnvironment:
         self.trade = Trade(self.executor)
 
         # 回测期间数据文件不变，打开缓存：读过的文件留在内存里
-        store.enable_cache()
+        # cache_files 不填时沿用 store 的上限；填了就按配置改
+        store.enable_cache(config.get('cache_files'))
 
     def advance_to(self, time):
         """把回测时钟推进到指定时刻。

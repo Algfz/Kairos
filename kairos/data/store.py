@@ -231,10 +231,12 @@ def upsert_funding(df: pd.DataFrame,
 
 
 # ---- 数据缓存 ----
-# 缓存只在回测这类"数据文件不会变"的场景打开：读过的 K 线和资金费率文件整份留在
-# 内存里，之后的查询在内存里切片，不再读磁盘。实盘不要打开，否则同步更新了文件也读到旧数据。
+# 缓存只在回测这类"数据文件不会变"的场景打开：读过的数据留在内存里，
+# 之后的查询在内存里切片，不再读磁盘。实盘不要打开，否则同步更新了文件也读到旧数据。
+# K 线按列缓存：时间索引只存一份，各列在第一次被请求时才读盘，内存按实际用到的列计算。
+# 资金费率只有一列，整份缓存。
 
-_CACHE = OrderedDict()              # K 线：文件路径 -> 整份 DataFrame
+_CACHE = OrderedDict()              # K 线：文件路径 -> _BarsHolder（按列缓存）
 _FUNDING_CACHE = OrderedDict()      # 资金费率：文件路径 -> 整份 DataFrame
 _CACHE_ENABLED = False
 MAX_CACHED_FILES = 256              # K 线最多缓存多少个文件，超出时淘汰最久没用的
@@ -244,14 +246,16 @@ MAX_CACHED_FUNDING_FILES = 2000     # 资金费率最多缓存多少个文件；
 def enable_cache(max_files: int | None = None) -> None:
     """打开数据缓存。
 
-    打开后 get_bars、get_last_bar_timestamp、get_funding、
-    get_last_funding_timestamp 会把读过的文件留在内存里。
+    打开后 get_bars、get_last_bar_timestamp、get_value_at、get_funding、
+    get_last_funding_timestamp 会把读过的数据留在内存里。
+    K 线按列缓存：请求过的列才会读盘并留在内存里。
     只适合回测：缓存打开期间文件被更新（同步写入）时，查询仍会读到旧数据。
     用完记得调 clear_cache() 释放内存。
 
     Args:
         max_files: K 线最多缓存多少个文件；None 表示保持当前上限。
-            本地全部 K 线读进内存大约要 10 GB。
+            全部九列都用到时，本地全部 K 线读进内存大约要 12 GB；
+            只用到少数几列时按列计算（例如索引 + open + close + quote_volume 约 4.7 GB）。
 
     Returns:
         None: 打开缓存，不返回内容。
@@ -279,8 +283,141 @@ def clear_cache() -> None:
     _FUNDING_CACHE.clear()
 
 
+class _BarsHolder:
+    """单个 K 线文件的按列缓存。
+
+    时间索引只保存一份；各列在第一次被请求时才从文件读取，之后一直留在内存里。
+    只用到少数几列时，内存占用按实际用到的列计算，不必把九列全部读进来。
+
+    Attributes:
+        path: Parquet 文件路径。
+        names: 文件里的数据列名（不含时间索引那一列）。
+        index: 时间索引，按时间升序；还没读过任何数据时为 None。
+        columns: 已读入的列，{列名: numpy 数组}。
+    """
+
+    def __init__(self, path: Path):
+        """读取文件尾部元数据，记录有哪些数据列；不读数据本身。
+
+        Args:
+            path: Parquet 文件路径。
+        """
+        self.path = path
+        # parquet 会把时间索引也存成一列（candle_begin_time），这里只留数据列
+        schema_names = pq.read_schema(path).names
+        self.index_column = 'candle_begin_time' if 'candle_begin_time' in schema_names else None
+        self.names = [name for name in schema_names if name != 'candle_begin_time']
+        self.index = None
+        self.columns = {}
+
+    def _store(self, data: pd.DataFrame, fields: list[str]) -> None:
+        """把刚读到的索引和各列存进缓存。
+
+        Args:
+            data: 刚从文件读出的 DataFrame。
+            fields: data 里要存进缓存的列名。
+        """
+        index = data.index
+
+        # 按位置切片要求索引有序；正常文件本来就有序，这里只是兜底
+        if index.is_monotonic_increasing:
+            order = None
+        else:
+            order = index.argsort()
+            index = index[order]
+
+        if self.index is None:
+            self.index = index
+
+        for name in fields:
+            values = data[name].to_numpy()
+            self.columns[name] = values if order is None else values[order]
+
+    def ensure_index(self) -> None:
+        """确保时间索引已经在缓存里。"""
+        if self.index is not None:
+            return
+
+        if self.index_column is not None:
+            # 直接读 parquet 里的时间列，不读任何数据列
+            table = pq.read_table(self.path, columns=[self.index_column])
+            index = pd.DatetimeIndex(table.column(self.index_column).to_pandas())
+            index.name = self.index_column
+            if not index.is_monotonic_increasing:
+                index = index.sort_values()
+            self.index = index
+        else:
+            # 文件里没有独立的时间列（不是本模块写出的文件）：整份读入，只留索引
+            self._store(pd.read_parquet(self.path), [])
+
+    def ensure(self, fields: list[str]) -> None:
+        """确保指定列已经在缓存里；缺的列一次性从文件读进来。
+
+        Args:
+            fields: 列名列表。
+        """
+        missing = [name for name in fields if name not in self.columns]
+        if missing:
+            self._store(pd.read_parquet(self.path, columns=missing), missing)
+
+    def slice(self, start_ts: pd.Timestamp, end_ts: pd.Timestamp,
+              fields: list[str]) -> pd.DataFrame:
+        """返回 [start_ts, end_ts) 内指定列的数据，是独立副本。
+
+        Args:
+            start_ts: 区间开始时间（包含）。
+            end_ts: 区间结束时间（不包含）。
+            fields: 要返回的列名列表。
+
+        Returns:
+            pd.DataFrame: 区间内的数据，修改它不会影响缓存。
+        """
+        self.ensure(fields)
+        # 没有任何列要读时（例如 fields 为空列表）也要先把索引读进来
+        self.ensure_index()
+
+        lo = self.index.searchsorted(start_ts, side='left')
+        hi = self.index.searchsorted(end_ts, side='left')
+
+        # 先按位置切出各列的片段并拷贝，再组装成小的 DataFrame
+        return pd.DataFrame(
+            {name: self.columns[name][lo:hi].copy() for name in fields},
+            index=self.index[lo:hi],
+            copy=False,
+        )
+
+
+def _bars_holder(path: Path) -> _BarsHolder:
+    """取出缓存里 path 对应的按列缓存；未命中时新建。
+
+    Args:
+        path: K 线 Parquet 文件路径。
+
+    Returns:
+        _BarsHolder: 该文件的按列缓存。
+    """
+    holder = _CACHE.get(path)
+
+    if holder is not None:
+        # 命中：标记为刚刚用过
+        _CACHE.move_to_end(path)
+        return holder
+
+    # 未命中：新建时只读文件尾部元数据，数据列等第一次被请求时再读
+    holder = _BarsHolder(path)
+    _CACHE[path] = holder
+
+    # 超出上限时删掉最久没用的
+    while len(_CACHE) > MAX_CACHED_FILES:
+        _CACHE.popitem(last=False)
+
+    return holder
+
+
 def _load_frame(cache: OrderedDict, max_files: int, path: Path, prepare = None) -> pd.DataFrame:
     """取出 cache 里 path 对应的整份数据；未命中时读文件并放进 cache。
+
+    只用于资金费率（只有一列）；K 线用按列缓存 _bars_holder。
 
     Args:
         cache: 存放数据的缓存字典。
@@ -399,9 +536,19 @@ def get_bars(symbol: str,
     end_ts = _to_utc_timestamp(end)
 
     if _CACHE_ENABLED:
-        # 缓存打开：整份在内存里，按位置切出 [start, end)
-        frame = _load_frame(_CACHE, MAX_CACHED_FILES, path)
-        bars = _slice_frame(frame, start_ts, end_ts)
+        # 缓存打开：只取需要的列，按位置切出 [start, end)
+        holder = _bars_holder(path)
+
+        if fields is None:
+            names = holder.names
+        else:
+            # 找出要求的列里，哪些不在数据里
+            missing_fields = set(fields) - set(holder.names)
+            if missing_fields:
+                raise ValueError(f'unknown fields: {sorted(missing_fields)}')
+            names = list(fields)
+
+        bars = holder.slice(start_ts, end_ts, names)
     else:
         # 缓存关闭：只读需要的列，再按时间过滤
         bars = _read_bars(path, fields)
@@ -458,19 +605,21 @@ def get_value_at(symbol: str,
             return None
         return float(bars[field].iloc[0])
 
-    frame = _load_frame(_CACHE, MAX_CACHED_FILES, path)
+    holder = _bars_holder(path)
 
-    if field not in frame.columns:
+    if field not in holder.names:
         raise ValueError(f'unknown fields: {[field]}')
 
+    holder.ensure([field])
+
     # 第一个开盘时间不早于 at 的位置
-    lo = frame.index.searchsorted(at_ts, side='left')
+    lo = holder.index.searchsorted(at_ts, side='left')
 
     # 没有这根 K 线
-    if lo >= len(frame) or frame.index[lo] != at_ts:
+    if lo >= len(holder.index) or holder.index[lo] != at_ts:
         return None
 
-    return float(frame[field].iat[lo])
+    return float(holder.columns[field][lo])
 
 def get_funding(symbol: str,
                 start: str | datetime,
@@ -597,11 +746,12 @@ def get_last_bar_timestamp(symbol: str,
         return None
 
     if _CACHE_ENABLED:
-        # 缓存里的整份按时间升序，最后一行就是最后一根
-        frame = _load_frame(_CACHE, MAX_CACHED_FILES, path)
-        if frame.empty:
+        # 缓存里的索引按时间升序，最后一个就是最后一根
+        holder = _bars_holder(path)
+        holder.ensure_index()
+        if len(holder.index) == 0:
             return None
-        return frame.index[-1]
+        return holder.index[-1]
 
     bars = pd.read_parquet(path)
     if bars.empty:

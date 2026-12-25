@@ -62,18 +62,24 @@ class BacktestExecutor:
             return False
 
     def validate(self, targets):
-        """核验汇总后的目标仓位，返回问题列表；不下单。
+        """核验汇总后的目标仓位；不下单。
 
-        有任何一条问题，调用方就不应该执行，账户的仓位保持原状。
+        结果分两类：
+
+        - 硬错误（格式不对、比例不是有限数值、市场不支持、现货做空、资金不足）：
+          说明策略或配置有问题。只要有一条，调用方就不应该执行，账户仓位保持原状。
+        - 跳过的品种：当前时刻取不到成交价的币。它本次不交易、持仓保持原样，
+          其余品种照常执行。单个币缺数据不应该让整个组合不换仓。
 
         Args:
             targets: 目标仓位，{(exchange, market, symbol): 比例}。
 
         Returns:
-            list[tuple]: 问题列表，每条是 (品种, 原因)；空列表表示核验通过。
-                资金不足是整体问题，品种位置为 None。
+            tuple[list[tuple], list]: (硬错误, 跳过的品种)，每条是 (品种, 原因)。
+                硬错误为空表示可以执行；资金不足是整体问题，品种位置为 None。
         """
         problems = []
+        skipped = []
 
         # 先让账户补算到当前时刻，这样持仓是最新状态
         # （补算只处理资金费和停止交易，不下单）
@@ -114,30 +120,32 @@ class BacktestExecutor:
                 problems.append((key, '现货不能做空'))
                 continue
 
-            # 规则 5：当前时刻必须能取到成交价，否则这个目标没法执行
+            # 规则 5：当前时刻取不到成交价：跳过这个币，不影响其他品种
             if not self._has_fill_price(key):
-                problems.append((key, '当前时刻取不到成交价'))
+                skipped.append((key, '当前时刻取不到成交价，跳过本次交易'))
                 continue
 
             # 这个品种占用的保证金倍数
             need += abs(fraction) / leverage
 
-        # 目标里没有、但当前有持仓的品种要平掉，平仓同样需要成交价
+        # 目标里没有、但当前有持仓的品种要平掉，平仓同样需要成交价；
+        # 取不到就保持原仓，不强行平仓
         for key in self.account.positions:
             if key not in targets and not self._has_fill_price(key):
-                problems.append((key, '要平仓但当前时刻取不到成交价'))
+                skipped.append((key, '要平仓但当前时刻取不到成交价，保持原仓'))
 
         # 规则 6：资金够不够。留一点浮点余量，避免刚好等于 1 时被误判
         if need > 1 + 1e-9:
             problems.append((None, f'资金不足：需要 {need:.2f} 倍权益'))
 
-        return problems
+        return problems, skipped
 
-    def execute(self, targets):
+    def execute(self, targets, skip=()):
         """让账户的仓位达到目标仓位。调用前应先核验（validate）。
 
         Args:
             targets: 目标仓位，{(exchange, market, symbol): 比例}。
+            skip: 本次不处理的品种，即 validate 返回的跳过的品种；它们的持仓保持原样。
 
         Returns:
             None: 直接修改账户，不返回内容。
@@ -145,9 +153,9 @@ class BacktestExecutor:
         # 目标金额按执行前的权益计算
         equity = self.account.equity()
 
-        # 要处理的品种：当前有持仓的，加上目标里出现的
+        # 要处理的品种：当前有持仓的，加上目标里出现的，去掉本次跳过的
         # 排序是为了每次运行的顺序一致
-        keys = sorted(set(self.account.positions) | set(targets))
+        keys = sorted((set(self.account.positions) | set(targets)) - set(skip))
 
         for key in keys:
             # 目标金额；目标里没有的品种按 0 处理，也就是要平掉

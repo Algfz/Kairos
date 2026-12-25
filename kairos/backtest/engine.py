@@ -36,7 +36,8 @@ class BacktestEngine:
         strategies: 策略实例列表。
         end: 回测结束时间（UTC）。
         equity_curve: 权益曲线，[(时间, 权益)]，运行过程中逐条追加。
-        problems: 每次执行遇到的问题，[(时间, 问题列表)]。
+        problems: 核验未通过的执行记录，[(时间, 问题列表)]。
+        skipped: 有币被跳过的执行记录，[(时间, 跳过的品种列表)]。
     """
 
     def __init__(self, environment, strategies, end, on_sample=None):
@@ -58,6 +59,8 @@ class BacktestEngine:
         self.equity_curve = []
         # 每次执行遇到什么问题；空列表表示一切正常
         self.problems = []
+        # 每次执行跳过了哪些取不到成交价的币；空列表表示没有被跳过的币
+        self.skipped = []
         # 给同一时刻的唤醒排先后，也避免队列比较策略对象
         # count() 每次 next() 返回 0、1、2、3……
         self._counter = itertools.count()
@@ -101,16 +104,20 @@ class BacktestEngine:
     def _execute(self, time):
         """汇总、核验、下单，并记一笔权益。"""
         try:
-            # Trade 汇总所有策略的目标，核验通过后交给执行器下单；
-            # 返回问题列表，空列表表示一切正常
-            problems = self.env.trade.execute()
+            # Trade 汇总所有策略的目标，核验后交给执行器下单；
+            # 返回 (硬错误, 跳过的品种)，两者都为空表示一切正常
+            problems, skipped = self.env.trade.execute()
         except ValueError as error:
             # 有策略从未提交过目标时 Trade 不执行；记下来，不中断回测
-            problems = [str(error)]
+            problems, skipped = [str(error)], []
 
         if problems:
-            # 记下这次执行遇到什么问题，主程序最后会打印出来
+            # 核验未通过：整轮没有交易，记下原因
             self.problems.append((time, problems))
+
+        if skipped:
+            # 个别币取不到成交价被跳过：其余币照常交易，记下跳过了谁
+            self.skipped.append((time, skipped))
 
         # 不管有没有交易，都记一笔权益
         equity = self.env.account.equity()

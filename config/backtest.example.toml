@@ -10,6 +10,7 @@ initial_cash = 100000         # 初始资金（USDT）
 # fee_rate = 0.0              # 手续费率
 # delist_grace = "1D"         # 多久没有新 K 线算停止交易
 # min_notional = 10.0         # 最小下单金额
+# cache_files = 256           # K 线最多缓存多少个文件；全市场 933 个约需 10 GB 内存
 
 [report]
 # 多策略时，为对照表逐个独立回测；不需要对照或策略很慢时可关闭。
